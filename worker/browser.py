@@ -40,6 +40,20 @@ CALL_TIMEOUT_S    = 180
 MAX_SESSIONS      = 3
 ROUTE_CHECK_THREADS = 16
 
+# A page is not opened with less free memory than this (MB; 0 = no check): on a full VM
+# the kernel kills Chromium, and systemd's default OOMPolicy restarts the whole worker.
+BROWSER_MIN_FREE_MB    = int(os.getenv("BROWSER_MIN_FREE_MB", "400"))
+# Renderer processes shared by every tab; each one costs memory even when idle
+BROWSER_RENDERER_LIMIT = max(1, int(os.getenv("BROWSER_RENDERER_LIMIT", "2")))
+_LAUNCH_ARGS = [
+    f"--renderer-process-limit={BROWSER_RENDERER_LIMIT}",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+]
+
 # Screenshots wait at most this long for the page's load event, then capture what rendered
 SCREENSHOT_LOAD_MS       = int(os.getenv("SCREENSHOT_LOAD_MS", "12000"))
 SCREENSHOT_TIMEOUT_MS    = 30_000
@@ -127,6 +141,40 @@ class StaleRef(Exception):
     """The element ref no longer exists on the page."""
 
 
+class LowMemory(RuntimeError):
+    """Too little free memory to open a page safely."""
+
+
+def _available_mb() -> int | None:
+    """MemAvailable from /proc/meminfo in MB, or None where it doesn't exist."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _check_memory() -> None:
+    if BROWSER_MIN_FREE_MB <= 0:
+        return
+    free = _available_mb()
+    if free is not None and free < BROWSER_MIN_FREE_MB:
+        log.warning("[browser] only %d MB free (need %d MB), not opening a page", free, BROWSER_MIN_FREE_MB)
+        raise LowMemory(
+            f"The server is low on memory ({free} MB free, {BROWSER_MIN_FREE_MB} MB needed to open "
+            "a page in the browser), so the page was not opened. Try again in a few minutes; plain "
+            "page fetches and data feeds still work."
+        )
+
+
+async def _new_page(context: Any) -> Any:
+    _check_memory()
+    return await context.new_page()
+
+
 # ── Event loop ─────────────────────────────────────────────────────────────
 
 _loop: asyncio.AbstractEventLoop | None = None
@@ -178,7 +226,7 @@ async def _browser() -> Any:
         if _s.playwright is None:
             _s.playwright = await async_playwright().start()
         log.info("[browser] launching Chromium")
-        _s.browser = await _s.playwright.chromium.launch(headless=True)
+        _s.browser = await _s.playwright.chromium.launch(headless=True, args=_LAUNCH_ARGS)
         _s.sites.clear()
         return _s.browser
 
@@ -263,6 +311,8 @@ async def _retry(make: Callable[[], Awaitable[T]]) -> T:
     """Run make() once more if Chromium crashed during the first attempt."""
     try:
         return await make()
+    except LowMemory:
+        raise
     except Exception:
         if _s.browser is not None and _s.browser.is_connected():
             raise
@@ -290,7 +340,7 @@ async def _settle(page: Any, selector: str | None, timeout_ms: int) -> None:
 
 async def _render(url: str, wait_for: str | None) -> str:
     async with _tabs():
-        page = await (await _site_context(net_guard.origin(url))).new_page()
+        page = await _new_page(await _site_context(net_guard.origin(url)))
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
             await _settle(page, wait_for, SCRAPE_IDLE_TIMEOUT_MS)
@@ -316,7 +366,7 @@ async def _capture(url: str, scroll: bool) -> list[dict[str, Any]]:
             responses.append(response)
 
     async with _tabs():
-        page = await (await _site_context(net_guard.origin(url))).new_page()
+        page = await _new_page(await _site_context(net_guard.origin(url)))
         page.on("response", on_response)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
@@ -444,9 +494,14 @@ async def _shoot(page: Any, load: Callable[[], Awaitable[Any]] | None, full_page
 
 async def _screenshot_url(url: str, full_page: bool) -> Shot:
     async with _tabs():
+        _check_memory()
         context = await (await _browser()).new_context()
         await context.route("**/*", _route_screenshot)
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception:
+            await _close(context)
+            raise
         try:
             return await _shoot(
                 page, lambda: page.goto(url, wait_until="commit", timeout=NAV_TIMEOUT_MS), full_page,
@@ -565,6 +620,7 @@ class TurnSessions:
             async def go() -> dict[str, Any]:
                 nonlocal session
                 if session is None:
+                    _check_memory()
                     self._count += 1
                     context = await _new_context()
                     session = _Session(sid or f"s{self._count}", context, await context.new_page())
