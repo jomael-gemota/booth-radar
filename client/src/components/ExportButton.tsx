@@ -3,16 +3,19 @@ import './ExportButton.css'
 
 interface Props {
   conversationId: string
+  /** The reply whose table to download; its snapshot, or the current table for the latest reply. */
+  turnId?: string
   label?: string
 }
 
-export default function ExportButton({ conversationId, label = '⬇ Export CSV' }: Props) {
+export default function ExportButton({ conversationId, turnId, label = '⬇ Export CSV' }: Props) {
   const [loading, setLoading] = useState(false)
 
   async function handleExport() {
     setLoading(true)
     try {
-      const res = await fetch(`/api/conversations/${conversationId}/export`)
+      const query = turnId ? `?turn=${encodeURIComponent(turnId)}` : ''
+      const res = await fetch(`/api/conversations/${conversationId}/export${query}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const blob = await res.blob()
       const url = URL.createObjectURL(blob)

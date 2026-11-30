@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 
 // ── Theme ─────────────────────────────────────────────────────────────────────
 
@@ -28,8 +28,8 @@ const MAX_INLINE_ROWS = 20
 // Default style columns only product tables have; their long text never fits the chat
 const PRODUCT_COLUMNS = new Set(['product title', 'style number', 'style name', 'description', 'bullets', 'specs'])
 
-function isProductTable(results: ResultRow[]): boolean {
-  return Object.keys(results[0] ?? {}).some((c) => PRODUCT_COLUMNS.has(c.trim().toLowerCase()))
+function isProductTable(columns: string[]): boolean {
+  return columns.some((c) => PRODUCT_COLUMNS.has(c.trim().toLowerCase()))
 }
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -42,6 +42,17 @@ interface UploadInfo {
   rowCount: number
 }
 
+/**
+ * The results table a reply produced. The latest reply's card shows the live table;
+ * earlier ones show these values, with rows only for small tables.
+ */
+interface ResultsInfo {
+  turnId: string
+  rowCount: number
+  columns: string[]
+  rows?: ResultRow[]
+}
+
 interface Message {
   id: string
   role: Role
@@ -50,6 +61,7 @@ interface Message {
   attachments?: Attachment[]
   upload?: UploadInfo
   duration?: number   // ms elapsed from send → turn complete
+  results?: ResultsInfo
 }
 
 interface ConversationSummary {
@@ -68,6 +80,7 @@ interface ConversationResponse {
     attachments?: Attachment[]
     upload?: UploadInfo
     duration?: number
+    results?: ResultsInfo
   }[]
   results: ResultRow[]
   activeTurnId: string | null
@@ -162,6 +175,14 @@ export default function ChatBox({ user }: { user: AuthUser }) {
   const [conversationId,  setConversationId]  = useState<string | null>(null)
   const [turnId,   setTurnId]   = useState<string | null>(null)
   const [results,  setResults]  = useState<ResultRow[]>([])
+  // The running turn changed the table: its card is live and the previous one is frozen
+  const [turnHasResults, setTurnHasResultsState] = useState(false)
+  // Read by stream callbacks, which can run twice before a re-render
+  const turnHasResultsRef = useRef(false)
+  const setTurnHasResults = useCallback((value: boolean) => {
+    turnHasResultsRef.current = value
+    setTurnHasResultsState(value)
+  }, [])
   const [busy,       setBusy]       = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [loadingConv, setLoadingConv] = useState(false)
@@ -301,9 +322,11 @@ export default function ChatBox({ user }: { user: AuthUser }) {
           attachments: m.attachments,
           upload:      m.upload,
           duration:    m.duration,
+          results:     m.results,
         })),
       ])
       setResults(c.results)
+      setTurnHasResults(false)
       setConversationId(id)
       conversationIdRef.current = id
       localStorage.setItem(activeConvKey(user.id), id)
@@ -349,7 +372,7 @@ export default function ChatBox({ user }: { user: AuthUser }) {
     if (id) {
       setMessages((prev) =>
         prev
-          .filter((m) => m.id !== id || m.text.trim() !== '' || m.attachments?.length)
+          .filter((m) => m.id !== id || m.text.trim() !== '' || m.attachments?.length || m.results)
           .map((m) =>
             m.id === id
               ? { ...m, streaming: false, ...(duration != null ? { duration } : {}) }
@@ -419,6 +442,39 @@ export default function ChatBox({ user }: { user: AuthUser }) {
     })
   }
 
+  /** The turn's first table change freezes the previous card with the table as it was. */
+  function handleResults(next: ResultRow[]) {
+    if (!turnHasResultsRef.current) {
+      setTurnHasResults(true)
+      const frozen = results
+      setMessages((prev) => {
+        const idx = prev.map((m) => Boolean(m.results)).lastIndexOf(true)
+        if (idx < 0) return prev
+        const info: ResultsInfo = {
+          turnId:   prev[idx].results!.turnId,
+          rowCount: frozen.length,
+          columns:  Object.keys(frozen[0] ?? {}),
+          rows:     frozen.length <= MAX_INLINE_ROWS ? frozen : undefined,
+        }
+        return prev.map((m, i) => (i === idx ? { ...m, results: info } : m))
+      })
+    }
+    setResults(next)
+  }
+
+  /** Give the turn's latest assistant bubble the card for the table the turn produced. */
+  function attachResults(forTurn: string, rows: ResultRow[]) {
+    const info: ResultsInfo = { turnId: forTurn, rowCount: rows.length, columns: Object.keys(rows[0] ?? {}) }
+    setMessages((prev) => {
+      const lastUser = prev.map((m) => m.role).lastIndexOf('user')
+      const idx      = prev.map((m) => m.role).lastIndexOf('assistant')
+      if (idx > lastUser && prev[idx].id !== 'welcome') {
+        return prev.map((m, i) => (i === idx ? { ...m, results: info } : m))
+      }
+      return [...prev, { id: genId(), role: 'assistant', text: '', results: info }]
+    })
+  }
+
   /** Add a status line; a progress line ("Mapped 12/123") replaces the progress line before it. */
   function handleStatus(text: string, progress: boolean) {
     const replace = progress && lastLineProgress.current && thinkingMsgId.current !== null
@@ -435,6 +491,7 @@ export default function ChatBox({ user }: { user: AuthUser }) {
     finishStreaming(elapsed)
     setBusy(false)
     setTurnId(null)
+    setTurnHasResults(false)
     setJobCheck((n) => n + 1)
     for (const text of pendingJobMessages.current.splice(0)) {
       addMessage({ id: genId(), role: 'assistant', text })
@@ -455,9 +512,10 @@ export default function ChatBox({ user }: { user: AuthUser }) {
     onThinking: handleThinking,
     onToken:    handleToken,
     onStatus:   handleStatus,
-    onResults:  setResults,
+    onResults:  handleResults,
     onFile:     handleFile,
     onDone: (res) => {
+      if (turnHasResultsRef.current && turnId) attachResults(turnId, res)
       setResults(res)
       endTurn()
     },
@@ -596,6 +654,7 @@ export default function ChatBox({ user }: { user: AuthUser }) {
     setTurnId(null)
     setBusy(false)
     setResults([])
+    setTurnHasResults(false)
     setMessages([WELCOME])
     setInput('')
     setUpload(null)
@@ -657,6 +716,33 @@ export default function ChatBox({ user }: { user: AuthUser }) {
 
   const isWelcomeState  = messages.length === 1 && messages[0].id === 'welcome'
   const displayMessages = messages.filter((m) => m.id !== 'welcome')
+
+  // The live table belongs to the last reply with a card; conversations saved before
+  // cards were per reply show it under their last reply
+  const liveCardId = turnHasResults ? null : (
+    [...displayMessages].reverse().find((m) => m.results)?.id
+      ?? (results.length ? [...displayMessages].reverse().find((m) => m.role === 'assistant')?.id : undefined)
+      ?? null
+  )
+
+  function renderResultsCard(msg: Message) {
+    if (!conversationId) return null
+    if (msg.id === liveCardId) {
+      if (!results.length) return null
+      return (
+        <ResultsCard
+          conversationId={conversationId}
+          turnId={msg.results?.turnId}
+          rowCount={results.length}
+          columns={Object.keys(results[0])}
+          rows={results}
+          busy={busy}
+        />
+      )
+    }
+    if (!msg.results?.rowCount) return null
+    return <ResultsCard conversationId={conversationId} {...msg.results} busy={false} />
+  }
 
   const last      = messages[messages.length - 1]
   const showTyping = busy && !(
@@ -971,30 +1057,22 @@ export default function ChatBox({ user }: { user: AuthUser }) {
                   )}
 
                   {displayMessages.map((msg) => (
-                    <MessageBubble
-                      key={msg.id}
-                      msg={msg}
-                      conversationId={conversationId ?? undefined}
-                      hasResults={results.length > 0}
-                    />
+                    <Fragment key={msg.id}>
+                      <MessageBubble msg={msg} />
+                      {renderResultsCard(msg)}
+                    </Fragment>
                   ))}
 
                   {showTyping && <TypingIndicator />}
 
-                  {results.length > 0 && conversationId && (
-                    <div className="results-block">
-                      {results.length <= MAX_INLINE_ROWS && !isProductTable(results) ? (
-                        <>
-                          <p className="results-label">
-                            📊 {results.length} row{results.length !== 1 ? 's' : ''} collected
-                          </p>
-                          <ResultsTable results={results} />
-                          <ExportButton conversationId={conversationId} />
-                        </>
-                      ) : (
-                        <ResultsFileCard results={results} conversationId={conversationId} busy={busy} />
-                      )}
-                    </div>
+                  {turnHasResults && results.length > 0 && conversationId && (
+                    <ResultsCard
+                      conversationId={conversationId}
+                      rowCount={results.length}
+                      columns={Object.keys(results[0])}
+                      rows={results}
+                      busy={busy}
+                    />
                   )}
 
                   <div ref={bottomRef} />
@@ -1201,13 +1279,7 @@ function WelcomeScreen({ name }: { name: string }) {
 
 // ── MessageBubble ────────────────────────────────────────────────────────────
 
-interface MessageBubbleProps {
-  msg: Message
-  conversationId?: string
-  hasResults?: boolean
-}
-
-function MessageBubble({ msg, conversationId, hasResults }: MessageBubbleProps) {
+function MessageBubble({ msg }: { msg: Message }) {
   if (msg.role === 'thinking') {
     return <ThinkingBubble text={msg.text} streaming={msg.streaming} />
   }
@@ -1274,9 +1346,6 @@ function MessageBubble({ msg, conversationId, hasResults }: MessageBubbleProps) 
               </span>
             )}
             <CopyButton text={msg.text} />
-            {conversationId && hasResults && (
-              <ExportCsvButton conversationId={conversationId} />
-            )}
           </div>
         )}
       </div>
@@ -1426,29 +1495,46 @@ function columnLabel(key: string): string {
   return key.charAt(0).toUpperCase() + key.slice(1)
 }
 
-/** Results too long to read in the chat: their size, columns and the CSV download. */
-function ResultsFileCard({ results, conversationId, busy }: {
-  results: ResultRow[]
+interface ResultsCardProps {
   conversationId: string
+  /** The reply the table belongs to; none while its turn is still running. */
+  turnId?: string
+  rowCount: number
+  columns: string[]
+  /** Small tables with rows render inline; the others are a download. */
+  rows?: ResultRow[]
   busy: boolean
-}) {
-  const columns = Object.keys(results[0] ?? {})
-  const rows = `${results.length.toLocaleString()} row${results.length !== 1 ? 's' : ''}`
-  return (
-    <div className="results-file">
-      <div className="results-file-icon" aria-hidden>📄</div>
-      <div className="results-file-body">
-        <p className="results-file-title">{rows} collected</p>
-        <p className="results-file-columns">{columns.map(columnLabel).join(' · ')}</p>
-        {busy ? (
-          <p className="results-file-note">The CSV file is ready to download when Booth Radar finishes.</p>
-        ) : isProductTable(results) ? (
-          <p className="results-file-note">Product details are too long to show here, so the full table is a CSV file.</p>
-        ) : (
-          <p className="results-file-note">Too many rows to show here, so the full table is a CSV file.</p>
-        )}
+}
+
+/** One reply's results: a small table inline, or a card with the CSV download. */
+function ResultsCard({ conversationId, turnId, rowCount, columns, rows, busy }: ResultsCardProps) {
+  const count = `${rowCount.toLocaleString()} row${rowCount !== 1 ? 's' : ''}`
+  if (rows && rowCount <= MAX_INLINE_ROWS && !isProductTable(columns)) {
+    return (
+      <div className="results-block">
+        <p className="results-label">📊 {count} collected</p>
+        <ResultsTable results={rows} />
+        <ExportButton conversationId={conversationId} turnId={turnId} />
       </div>
-      {!busy && <ExportButton conversationId={conversationId} label="⬇ Download CSV" />}
+    )
+  }
+  return (
+    <div className="results-block">
+      <div className="results-file">
+        <div className="results-file-icon" aria-hidden>📄</div>
+        <div className="results-file-body">
+          <p className="results-file-title">{count} collected</p>
+          <p className="results-file-columns">{columns.map(columnLabel).join(' · ')}</p>
+          {busy ? (
+            <p className="results-file-note">The CSV file is ready to download when Booth Radar finishes.</p>
+          ) : isProductTable(columns) ? (
+            <p className="results-file-note">Product details are too long to show here, so the full table is a CSV file.</p>
+          ) : (
+            <p className="results-file-note">Too many rows to show here, so the full table is a CSV file.</p>
+          )}
+        </div>
+        {!busy && <ExportButton conversationId={conversationId} turnId={turnId} label="⬇ Download CSV" />}
+      </div>
     </div>
   )
 }
@@ -1474,48 +1560,6 @@ function ResultsTable({ results }: { results: ResultRow[] }) {
         </tbody>
       </table>
     </div>
-  )
-}
-
-// ── ExportCsvButton ───────────────────────────────────────────────────────────
-
-function ExportCsvButton({ conversationId }: { conversationId: string }) {
-  const [state, setState] = useState<'idle' | 'loading' | 'done'>('idle')
-
-  async function handleExport() {
-    if (state === 'loading') return
-    setState('loading')
-    try {
-      const res = await fetch(`/api/conversations/${conversationId}/export`)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const blob = await res.blob()
-      const url  = URL.createObjectURL(blob)
-      const a    = document.createElement('a')
-      a.href     = url
-      a.download = `booth-radar-${conversationId}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
-      setState('done')
-      setTimeout(() => setState('idle'), 2000)
-    } catch (err) {
-      console.error('export failed', err)
-      setState('idle')
-    }
-  }
-
-  return (
-    <button
-      type="button"
-      className={`copy-btn${state === 'done' ? ' copy-btn--copied' : ''}`}
-      onClick={handleExport}
-      disabled={state === 'loading'}
-      title={state === 'loading' ? 'Exporting…' : 'Export results to CSV'}
-    >
-      {state === 'done' ? <CheckIcon /> : <DownloadIcon />}
-      <span className="copy-btn-label">
-        {state === 'loading' ? 'Exporting…' : state === 'done' ? 'Exported' : 'Export CSV'}
-      </span>
-    </button>
   )
 }
 
