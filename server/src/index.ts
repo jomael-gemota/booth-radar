@@ -9,7 +9,7 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { connectDb } from './db.js';
-import { attachWorker, isWorkerConnected } from './relay.js';
+import { attachWorker, ensureResultSnapshotIndexes, isWorkerConnected } from './relay.js';
 import { chatRouter } from './routes/chat.js';
 import { jobsRouter } from './routes/jobs.js';
 import { ensureJobIndexes } from './jobs.js';
@@ -26,6 +26,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 async function main() {
   await connectDb();
   await ensureJobIndexes();
+  await ensureResultSnapshotIndexes();
 
   const MONGODB_URI = process.env.MONGODB_URI ?? 'mongodb://localhost:27017';
 
