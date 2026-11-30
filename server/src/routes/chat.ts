@@ -7,6 +7,7 @@ import {
   files,
   getTurnConversationId,
   isWorkerConnected,
+  resultSnapshots,
   startTurn,
   subscribe,
   type ChatMessage,
@@ -29,6 +30,8 @@ const HISTORY_WINDOW = 30;
 const MAX_UPLOAD_ROWS = 1000;
 const MAX_UPLOAD_COLUMNS = 50;
 const MAX_UPLOAD_CHARS = 60_000;
+// Earlier replies' tables up to this size come with their rows (the chat's inline limit)
+const MAX_INLINE_ROWS = 20;
 
 function parseId(raw: string): ObjectId | null {
   return /^[a-f0-9]{24}$/i.test(raw) ? new ObjectId(raw) : null;
@@ -200,14 +203,19 @@ chatRouter.get('/conversations/:id', async (req: Request, res: Response) => {
     res.status(404).json({ error: 'not found' });
     return;
   }
+  const inlineSnapshots = await resultSnapshots()
+    .find({ conversationId: convo._id, rowCount: { $lte: MAX_INLINE_ROWS } }, { projection: { turnId: 1, rows: 1 } })
+    .toArray();
+  const snapshotRows = new Map(inlineSnapshots.map((s) => [s.turnId, s.rows]));
   res.json({
     id:          convo._id.toHexString(),
-    messages:    convo.messages.map(({ role, content, attachments, duration, upload }) => ({
+    messages:    convo.messages.map(({ role, content, attachments, duration, upload, results }) => ({
       role,
       content,
       attachments,
       duration,
       upload: upload ? { name: upload.name, rowCount: upload.rows.length } : undefined,
+      results: results ? { ...results, rows: snapshotRows.get(results.turnId) } : undefined,
     })),
     results:     convo.results,
     activeTurnId: activeTurnFor(req.params.id) ?? null,
@@ -341,22 +349,28 @@ chatRouter.post('/conversations/:id/generate-title', async (req: Request, res: R
 });
 
 // ── GET /api/conversations/:id/export ──────────────────────────────────────
-// Returns the conversation's results table as a CSV file
+// Returns the conversation's results table as a CSV file. With ?turn=<turnId>, the
+// table as that reply left it (the current table when the reply's card is the latest).
 chatRouter.get('/conversations/:id/export', async (req: Request, res: Response) => {
   const convo = await findOwnedConv(req.params.id, req.user!.id);
   if (!convo) {
     res.status(404).json({ error: 'not found' });
     return;
   }
-  if (!convo.results.length) {
+  const turnId = typeof req.query.turn === 'string' ? req.query.turn : '';
+  const snapshot = turnId
+    ? await resultSnapshots().findOne({ conversationId: convo._id, turnId }, { projection: { rows: 1 } })
+    : null;
+  const rows = snapshot?.rows ?? convo.results;
+  if (!rows.length) {
     res.status(409).json({ error: 'no results to export yet' });
     return;
   }
 
-  const filename = `booth-radar-${req.params.id}.csv`;
+  const filename = `booth-radar-${req.params.id}${snapshot ? `-${turnId}` : ''}.csv`;
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  res.send(buildCsv(convo.results));
+  res.send(buildCsv(rows));
 });
 
 // ── GET /api/files/:id ─────────────────────────────────────────────────────

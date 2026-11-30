@@ -25,6 +25,16 @@ export interface Upload {
   rows: string[][];
 }
 
+/**
+ * The results table a reply produced. The latest one in a conversation is the live
+ * table; older ones have a snapshot in `resultSnapshots` under their turnId.
+ */
+export interface ResultsRef {
+  turnId: string;
+  rowCount: number;
+  columns: string[];
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'thinking';
   content: string;
@@ -33,6 +43,17 @@ export interface ChatMessage {
   upload?: Upload;
   /** Milliseconds from worker dispatch to turn completion (assistant messages only). */
   duration?: number;
+  /** Set on the reply of a turn that changed the results table. */
+  results?: ResultsRef;
+}
+
+export interface ResultSnapshotDoc {
+  _id: ObjectId;
+  conversationId: ObjectId;
+  turnId: string;
+  rowCount: number;
+  rows: ResultRow[];
+  createdAt: Date;
 }
 
 export interface FileDoc {
@@ -107,6 +128,8 @@ interface Turn {
   restarts: number;
   /** The worker disconnected mid-turn and hasn't reported the turn since. */
   orphaned: boolean;
+  /** The worker sent a results frame: this turn changed the table. */
+  resultsChanged: boolean;
 }
 
 // How long a finished turn's events stay available for late SSE subscribers
@@ -131,6 +154,18 @@ export function conversations() {
 
 export function files() {
   return getDb().collection<FileDoc>('files');
+}
+
+export function resultSnapshots() {
+  return getDb().collection<ResultSnapshotDoc>('resultSnapshots');
+}
+
+export async function ensureResultSnapshotIndexes(): Promise<void> {
+  await resultSnapshots().createIndex({ conversationId: 1, turnId: 1 }, { unique: true });
+}
+
+function resultsRef(turnId: string, rows: ResultRow[]): ResultsRef {
+  return { turnId, rowCount: rows.length, columns: Object.keys(rows[0] ?? {}) };
 }
 
 export function isWorkerConnected(): boolean {
@@ -193,6 +228,7 @@ export function startTurn(
     request: { messages, results },
     restarts: 0,
     orphaned: false,
+    resultsChanged: false,
   });
   activeTurns.set(conversationId.toHexString(), turnId);
   sendChat(workerSocket, turnId, conversationId, messages, results, job);
@@ -254,7 +290,7 @@ function broadcast(turnId: string, turn: Turn, type: WorkerEventType, payload: u
 
 /** Show a server-side status line in the turn's activity, and keep it in the saved thinking. */
 function broadcastStatus(turnId: string, turn: Turn, text: string): void {
-  persist(turn, 'status', { text }).catch(() => undefined);
+  persist(turnId, turn, 'status', { text }).catch(() => undefined);
   broadcast(turnId, turn, 'status', { text });
 }
 
@@ -276,7 +312,7 @@ export function subscribe(turnId: string, res: Response, after = 0): boolean {
 
 // ── Persistence ────────────────────────────────────────────────────────────
 
-async function persist(turn: Turn, type: WorkerEventType, payload: unknown): Promise<void> {
+async function persist(turnId: string, turn: Turn, type: WorkerEventType, payload: unknown): Promise<void> {
   if (type === 'cancelled') return; // turn was aborted — nothing to save
   const col = conversations();
   if (type === 'thinking') {
@@ -294,6 +330,7 @@ async function persist(turn: Turn, type: WorkerEventType, payload: unknown): Pro
     turn.lastLineProgress = Boolean(progress);
   } else if (type === 'results') {
     const { results } = payload as { results: ResultRow[] };
+    turn.resultsChanged = true;
     await writeConversation(turn.conversationId, () =>
       col.updateOne({ _id: turn.conversationId }, { $set: { results, updatedAt: new Date() } }),
     );
@@ -313,17 +350,41 @@ async function persist(turn: Turn, type: WorkerEventType, payload: unknown): Pro
       at: now,
       duration,
       ...(turn.attachments.length ? { attachments: turn.attachments } : {}),
+      ...(turn.resultsChanged ? { results: resultsRef(turnId, results) } : {}),
     });
-    await writeConversation(turn.conversationId, () =>
-      col.updateOne(
+    await writeConversation(turn.conversationId, async () => {
+      if (turn.resultsChanged) await freezeLiveResults(turn);
+      await col.updateOne(
         { _id: turn.conversationId },
         {
           $set:  { results, updatedAt: now },
           $push: { messages: { $each: newMessages } } as never,
         },
-      ),
-    );
+      );
+    });
   }
+}
+
+/** Save the live card's table, as this turn found it, before this turn's card replaces it. */
+async function freezeLiveResults(turn: Turn): Promise<void> {
+  const col = conversations();
+  const convo = await col.findOne({ _id: turn.conversationId }, { projection: { 'messages.results': 1 } });
+  const messages = convo?.messages ?? [];
+  let live: ResultsRef | undefined;
+  for (let i = messages.length - 1; i >= 0 && !live; i--) live = messages[i].results;
+  if (!live) return;
+
+  const rows = turn.request.results;
+  await resultSnapshots().updateOne(
+    { conversationId: turn.conversationId, turnId: live.turnId },
+    { $setOnInsert: { rowCount: rows.length, rows, createdAt: new Date() } },
+    { upsert: true },
+  );
+  await col.updateOne(
+    { _id: turn.conversationId },
+    { $set: { 'messages.$[m].results': resultsRef(live.turnId, rows) } },
+    { arrayFilters: [{ 'm.results.turnId': live.turnId }] },
+  );
 }
 
 /** Store a worker file and return the metadata sent to the browser (never the bytes). */
@@ -493,7 +554,7 @@ export function attachWorker(ws: WebSocket): void {
       return;
     }
 
-    persist(turn, msg.type, msg.payload).catch((err) =>
+    persist(msg.turnId, turn, msg.type, msg.payload).catch((err) =>
       console.error('[db] failed to persist turn event', err),
     );
     broadcast(msg.turnId, turn, msg.type, msg.payload);
