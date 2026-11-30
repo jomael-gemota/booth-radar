@@ -230,6 +230,45 @@ sudo systemctl restart booth-radar-worker
 
 > If `worker/.env` was changed, a restart is required — systemd does not hot-reload env files.
 
+**Memory.** Chromium needs about 400 MB per heavy page. When the VM runs out, the kernel kills a Chromium process, and systemd's default `OOMPolicy=stop` then restarts the whole worker, so the request starts over and dies at the same page. Check with `free -m` and `sudo journalctl -k | grep -i "killed process"`. Keep memory free and let the worker survive a killed renderer:
+
+```bash
+# End disconnected remote-desktop (xrdp) sessions after an hour: in /etc/xrdp/sesman.ini, [Sessions]
+#   KillDisconnected=true
+#   DisconnectedTimeLimit=3600
+sudo systemctl restart xrdp-sesman   # sesman reads the file only at start; may drop your RDP connection
+
+# 4 GB swap so short spikes slow down instead of killing processes
+sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+# A killed Chromium process fails only that page, not the worker
+sudo mkdir -p /etc/systemd/system/booth-radar-worker.service.d
+printf '[Service]\nOOMPolicy=continue\n' | sudo tee /etc/systemd/system/booth-radar-worker.service.d/oom.conf
+sudo systemctl daemon-reload && sudo systemctl restart booth-radar-worker
+```
+
+**If the VM lags** (slow desktop, "The server is low on memory" replies, or `systemctl` / `loginctl` failing with "No buffer space available"), look for leftover remote-desktop sessions. Each xrdp desktop holds 300–450 MB; on 2026-11-30, 20 of them held 7.3 GB of the VM's 7.9 GB. Use `sudo`: without it, `loginctl` fails with "No buffer space available" once your user's desktops use up its D-Bus connections.
+
+```bash
+# Sessions, then the memory each one holds and what runs in it
+sudo loginctl list-sessions
+ps -eo rss=,cgroup:100=,comm= | awk '{ if (match($2, /session-[^.]*/)) { s=substr($2, RSTART+8, RLENGTH-8); m[s]+=$1; if (length(c[s]) < 100) c[s]=c[s] " " $3 } } END { for (s in m) printf "%-4s %6d MB %s\n", s, m[s]/1024, c[s] }' | sort -k2 -rn
+
+# The session this shell is in (keep it), and check that Hermes and other services aren't in one
+grep -o 'session-[^.]*' /proc/$$/cgroup
+for p in $(pgrep -f "hermes gateway"); do grep -o 'session-[^.]*' /proc/$p/cgroup || echo "$p not in a session"; done
+
+# End the others (unsaved work in their open apps is lost), then check memory
+sudo loginctl terminate-session <id>
+free -m
+```
+
+Logging out from the desktop's menu instead of closing the RDP window ends the session at once.
+
+Before opening a page the worker checks free memory: below `BROWSER_MIN_FREE_MB` (default **400**) the tool call fails with "The server is low on memory…" instead of risking the kill. Chromium runs at most `BROWSER_RENDERER_LIMIT` (default **2**) renderer processes shared by all tabs. See [the design log entry](design-log/2026-11-30-worker-out-of-memory.md).
+
 **Restarting mid-turn is safe.** When the worker disconnects, running chat turns wait for it to come back instead of failing. After a network blip, the worker resumes the turn and sends the output it queued while offline. After a restart or crash, the server sends the request again and the user sees a "starting your request again" line. A turn fails only if the worker stays offline for `WORKER_GRACE_MS` (server env, default **120000** ms), or if the worker loses the same turn more than `MAX_TURN_RESTARTS` times (default **2**). See [the design log entry](design-log/2026-11-25-survive-worker-disconnects.md).
 
 ---
