@@ -22,6 +22,7 @@ import ExportButton from './ExportButton'
 import JobChip from './JobChip'
 import { readStyleList, STYLE_LIST_ACCEPT, type StyleList } from '../lib/styleList'
 import './ChatBox.css'
+import { renderMarkdown } from '../lib/markdown'
 
 // Larger results aren't rendered in the chat; they download as a CSV file
 const MAX_INLINE_ROWS = 20
@@ -1360,37 +1361,7 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-// ── Markdown rendering ───────────────────────────────────────────────────────
-
-function escapeHtml(s: string) {
-  return s
-    .replace(/&/g,  '&amp;')
-    .replace(/</g,  '&lt;')
-    .replace(/>/g,  '&gt;')
-    .replace(/"/g,  '&quot;')
-    .replace(/'/g,  '&#39;')
-}
-
-function renderMarkdown(text: string) {
-  let html = escapeHtml(text)
-
-  html = html.replace(/```([\s\S]*?)```/g, (_, code: string) =>
-    `<pre class="code-block"><code>${code.replace(/^\n/, '')}</code></pre>`,
-  )
-
-  html = html.replace(/`([^`\n]+)`/g, '<code class="code-inline">$1</code>')
-
-  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-
-  html = html.replace(
-    /(https?:\/\/[^\s<"]+[^\s<.,;:!?)\]'"&])/g,
-    '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>',
-  )
-
-  html = html.replace(/\n/g, '<br/>')
-
-  return html
-}
+// ── Message content ──────────────────────────────────────────────────────────
 
 function MessageContent({ text, streaming }: { text: string; streaming?: boolean }) {
   return (
