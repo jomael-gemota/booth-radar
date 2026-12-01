@@ -18,9 +18,11 @@ import { useStream, type Attachment, type ResultRow } from '../hooks/useStream'
 import { logout, type AuthUser } from '../hooks/useAuth'
 import AccountPage from './AccountPage'
 import UserLogsPage from './UserLogsPage'
+import AdminConversationsPage from './AdminConversationsPage'
 import ExportButton from './ExportButton'
 import JobChip from './JobChip'
 import { readStyleList, STYLE_LIST_ACCEPT, type StyleList } from '../lib/styleList'
+import { renderMarkdown } from '../lib/markdown'
 import './ChatBox.css'
 
 // Larger results aren't rendered in the chat; they download as a CSV file
@@ -162,7 +164,7 @@ export default function ChatBox({ user }: { user: AuthUser }) {
 
   // Profile dropdown + account / admin pages
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
-  const [view, setView] = useState<'chat' | 'account' | 'userlogs'>('chat')
+  const [view, setView] = useState<'chat' | 'account' | 'userlogs' | 'conversations'>('chat')
   const [nickname, setNickname] = useState<string | null>(null)
   const profileMenuRef = useRef<HTMLDivElement>(null)
 
@@ -946,12 +948,20 @@ export default function ChatBox({ user }: { user: AuthUser }) {
                 <AccountIcon /> My Account
               </button>
               {user.email === 'jomael@outdoorequipped.com' && (
-                <button
-                  className="sidebar-profile-menu-item"
-                  onClick={() => { setProfileMenuOpen(false); setView('userlogs') }}
-                >
-                  <UsersIcon /> User Logs
-                </button>
+                <>
+                  <button
+                    className="sidebar-profile-menu-item"
+                    onClick={() => { setProfileMenuOpen(false); setView('userlogs') }}
+                  >
+                    <UsersIcon /> User Logs
+                  </button>
+                  <button
+                    className="sidebar-profile-menu-item"
+                    onClick={() => { setProfileMenuOpen(false); setView('conversations') }}
+                  >
+                    <ChatLogsIcon /> Conversation Logs
+                  </button>
+                </>
               )}
               <div className="sidebar-profile-menu-divider" />
               <button
@@ -1014,6 +1024,11 @@ export default function ChatBox({ user }: { user: AuthUser }) {
             user={user}
             onBack={() => setView('chat')}
           />
+
+        ) : view === 'conversations' ? (
+
+          /* ── Admin: Conversation Logs page (jomael only) ──────────── */
+          <AdminConversationsPage onBack={() => setView('chat')} />
 
         ) : (
           /* ── Chat view ────────────────────────────────────────────── */
@@ -1360,37 +1375,7 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-// ── Markdown rendering ───────────────────────────────────────────────────────
-
-function escapeHtml(s: string) {
-  return s
-    .replace(/&/g,  '&amp;')
-    .replace(/</g,  '&lt;')
-    .replace(/>/g,  '&gt;')
-    .replace(/"/g,  '&quot;')
-    .replace(/'/g,  '&#39;')
-}
-
-function renderMarkdown(text: string) {
-  let html = escapeHtml(text)
-
-  html = html.replace(/```([\s\S]*?)```/g, (_, code: string) =>
-    `<pre class="code-block"><code>${code.replace(/^\n/, '')}</code></pre>`,
-  )
-
-  html = html.replace(/`([^`\n]+)`/g, '<code class="code-inline">$1</code>')
-
-  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-
-  html = html.replace(
-    /(https?:\/\/[^\s<"]+[^\s<.,;:!?)\]'"&])/g,
-    '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>',
-  )
-
-  html = html.replace(/\n/g, '<br/>')
-
-  return html
-}
+// ── Message content ──────────────────────────────────────────────────────────
 
 function MessageContent({ text, streaming }: { text: string; streaming?: boolean }) {
   return (
@@ -1810,6 +1795,17 @@ function UsersIcon() {
       <circle cx="9" cy="7" r="4" />
       <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
       <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+    </svg>
+  )
+}
+
+function ChatLogsIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      <line x1="8" y1="9" x2="16" y2="9" />
+      <line x1="8" y1="13" x2="13" y2="13" />
     </svg>
   )
 }
