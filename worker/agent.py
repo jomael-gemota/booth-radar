@@ -1354,22 +1354,41 @@ def _same_page(a: str, b: str) -> bool:
     return bool(a.strip()) and norm(a) == norm(b)
 
 
+def _is_url_column(name: str) -> bool:
+    name = name.replace("_", " ").strip().casefold()
+    return name in _URL_FIELDS or name.endswith(" url")
+
+
+def _apply_screenshot_links(table: ResultsTable, emit: Emit) -> int:
+    """Write the turn's screenshot links on the rows of their pages; returns rows linked."""
+    url_columns = [c for c in table.columns if _is_url_column(c)]
+    if not table.screenshot_links or not url_columns:
+        return 0
+    column = _column(table, SCREENSHOT_COLUMN) or SCREENSHOT_COLUMN
+    count = 0
+    for page_url, link in table.screenshot_links.items():
+        count += table.set_where(lambda row, u=page_url: any(_same_page(row[c], u) for c in url_columns), column, link)
+    if count:
+        _emit_results(table, emit)
+    return count
+
+
 def _link_screenshot(table: ResultsTable, emit: Emit, page_url: str, token: str) -> str:
     """Write the screenshot's public link on the rows for *page_url*; returns a note for the agent."""
-    if not len(table):
-        return ""
     if not _public_url:
         return "The screenshot link couldn't be added to the results table (the server didn't send its public URL)."
-    url_columns = [c for c in table.columns if c.casefold() in _URL_FIELDS]
-    if not url_columns:
-        return f"The results table has no URL column, so the link isn't in the {SCREENSHOT_COLUMN} column."
-    column = _column(table, SCREENSHOT_COLUMN) or SCREENSHOT_COLUMN
-    link = f"{_public_url}/api/shots/{token}"
-    count = table.set_where(lambda row: any(_same_page(row[c], page_url) for c in url_columns), column, link)
+    table.screenshot_links[page_url] = f"{_public_url}/api/shots/{token}"
+    url_columns = [c for c in table.columns if _is_url_column(c)]
+    count = sum(
+        1 for row in table.snapshot() if any(_same_page(row[c], page_url) for c in url_columns)
+    )
+    _apply_screenshot_links(table, emit)
     if not count:
-        return f"No row in the results table has this URL, so the link isn't in the {column} column."
-    _emit_results(table, emit)
-    return f"Its public link is in the {column} column of {count} row{'s' if count != 1 else ''} (and in the CSV)."
+        return (
+            f"No row in the results table has this URL yet. When this turn ends, its public link "
+            f"goes into the {SCREENSHOT_COLUMN} column of rows whose URL column is this page."
+        )
+    return f"Its public link is in the {SCREENSHOT_COLUMN} column of {count} row{'s' if count != 1 else ''} (and in the CSV)."
 
 
 def _run_tool(
@@ -1699,10 +1718,14 @@ def run_turn(
 
     try:
         if AGENT_TOOL_MODE == "mcp":
-            return _run_mcp_turn(turn_id, convo, table, emit, ack, cancel, call_tool)
-        return _run_inline_turn(convo, table, emit, ack, cancel, call_tool)
+            reply, _ = _run_mcp_turn(turn_id, convo, table, emit, ack, cancel, call_tool)
+        else:
+            reply, _ = _run_inline_turn(convo, table, emit, ack, cancel, call_tool)
     finally:
         sessions.close()
+    # Rows scraped after a screenshot of their page get its link too
+    _apply_screenshot_links(table, emit)
+    return reply, table.snapshot()
 
 
 def _run_inline_turn(
