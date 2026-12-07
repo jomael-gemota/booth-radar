@@ -6,6 +6,8 @@ Connects to the Express server over WebSocket and runs chat turns:
   2. Runs the Booth Radar agent (Hermes + scraping tools)
   3. Sends token / status / results / file / done / error frames back to the server
 
+On connect the server sends { type: "config", publicUrl } (used for screenshot links).
+
 Background jobs (jobs.py) run outside turns: the server sends job_run / job_pause /
 job_cancel, and the worker answers with job_created / job_progress / job_finished.
 
@@ -33,7 +35,7 @@ from websockets.exceptions import ConnectionClosed
 import artifacts
 import jobs
 import tool_bridge
-from agent import AGENT_TOOL_MODE, TurnCancelled, run_turn
+from agent import AGENT_TOOL_MODE, TurnCancelled, run_turn, set_public_url
 from extractor import EXTRACT_MODEL
 
 # ── Logging ────────────────────────────────────────────────────────────────
@@ -273,6 +275,10 @@ async def run() -> None:
                             continue
 
                         msg_type = msg.get("type")
+
+                        if msg_type == "config":
+                            set_public_url(str(msg.get("publicUrl") or ""))
+                            continue
 
                         if msg_type == "cancel":
                             turn_id = msg.get("turnId")

@@ -41,7 +41,10 @@ order and stop at the first that gives the items the user wants.
 7. **fetch_page** only to understand a site's layout or answer a question.
 8. **Screenshots.** When the user asks to see or screenshot a page, call
    `screenshot` with `url` (or `session` for a page you clicked through;
-   `full_page` for the whole page). The image appears below your reply.
+   `full_page` for the whole page). The image appears below your reply, and its
+   public link goes into the `Screenshot` column of the rows with that URL (so
+   it's in the CSV). To screenshot pages already in the table, pass each `url`
+   exactly as it appears in the table's URL column.
 
 ## Fields
 

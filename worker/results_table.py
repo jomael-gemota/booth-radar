@@ -12,6 +12,7 @@ so every change takes the table's lock. While a job is filling the table
 from __future__ import annotations
 
 import threading
+from typing import Callable
 
 Row = dict[str, str]
 
@@ -124,6 +125,24 @@ class ResultsTable:
                     updated += filled
             self._reindex()
         return 0, updated
+
+    def set_where(self, matches: Callable[[Row], bool], column: str, value: str) -> int:
+        """
+        Set *column* to *value* (replacing what was there) on every row *matches*
+        accepts; the column is added only when a row matches. Returns rows changed.
+        """
+        with self._lock:
+            hits = [row for row in self.rows if matches(row)]
+            if not hits:
+                return 0
+            if column not in self.columns:
+                self.columns.append(column)
+                for row in self.rows:
+                    row[column] = ""
+            for row in hits:
+                row[column] = value
+            self._reindex()
+            return len(hits)
 
     def clear(self) -> str | None:
         """Empty the table; returns an error message while a job is filling it."""

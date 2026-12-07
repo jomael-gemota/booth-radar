@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -63,6 +64,16 @@ HISTORY_ROW_CHARS    = 300
 BOOTH_FIELDS = ("brand", "booth")
 # Columns filled with the page URL when the extractor leaves them empty
 _URL_FIELDS = {"url", "link", "page url", "product url", "source url"}
+SCREENSHOT_COLUMN = "Screenshot"
+
+# The app's public URL, sent by the server on connect; screenshot links in the
+# results table are built from it
+_public_url = ""
+
+
+def set_public_url(url: str) -> None:
+    global _public_url
+    _public_url = url.strip().rstrip("/")
 
 Emit = Callable[[str, dict[str, Any]], None]
 Row = dict[str, str]
@@ -294,8 +305,10 @@ _TOOL_DOCS: list[tuple[str, str, str, str]] = [
         "Takes a PNG screenshot of a page and attaches it to the reply.\n"
         "Pass `url` to load the page fresh (images are shown), or `session` to\n"
         "capture an open browser session's current view. Set `full_page=true` to\n"
-        "scroll and capture the entire page height. Only call this when the user\n"
-        "explicitly asks for a screenshot.",
+        "scroll and capture the entire page height. The screenshot's public link is\n"
+        "written to the Screenshot column of rows whose URL column is this page, so\n"
+        "pass the URL exactly as it appears in the table. Only call this when the\n"
+        "user explicitly asks for a screenshot.",
     ),
 ]
 
@@ -1280,7 +1293,7 @@ def _tool_map_site(args: dict[str, Any], emit: Emit) -> str:
 _SESSION_TOOLS = {"navigate", "snapshot", "click", "fill", "select", "scroll_until_end"}
 
 
-def _tool_screenshot(args: dict[str, Any], emit: Emit, sessions: TurnSessions) -> str:
+def _tool_screenshot(args: dict[str, Any], table: ResultsTable, emit: Emit, sessions: TurnSessions) -> str:
     sid  = str(args.get("session") or "").strip()
     url  = str(args.get("url")     or "").strip()
     full = bool(args.get("full_page"))
@@ -1309,14 +1322,16 @@ def _tool_screenshot(args: dict[str, Any], emit: Emit, sessions: TurnSessions) -
         return f"Error: the screenshot is {len(png) // 1_000_000} MB, over the {MAX_SCREENSHOT_BYTES // 1_000_000} MB limit."
 
     host = urlsplit(page_url).hostname or "page"
+    token = secrets.token_urlsafe(24)
     emit("file", {
         "name": f"screenshot-{host}-{int(time.time())}.png",
         "mime": "image/png",
         "data": base64.b64encode(png).decode("ascii"),
+        "publicToken": token,
     })
 
     what = "Full-page screenshot" if full and not shrunk else "Screenshot"
-    notes = []
+    notes = [_link_screenshot(table, emit, page_url, token)]
     if shrunk:
         notes.append("The full page was too large, so only the visible part was captured.")
     if not shot.complete:
@@ -1329,8 +1344,32 @@ def _tool_screenshot(args: dict[str, Any], emit: Emit, sessions: TurnSessions) -
         )
     return " ".join([
         f"{what} of {page_url} ({len(png) // 1024} KB) is shown to the user below your reply.",
-        *notes,
+        *(n for n in notes if n),
     ])
+
+
+def _same_page(a: str, b: str) -> bool:
+    def norm(url: str) -> str:
+        return url.split("#", 1)[0].strip().rstrip("/").casefold()
+    return bool(a.strip()) and norm(a) == norm(b)
+
+
+def _link_screenshot(table: ResultsTable, emit: Emit, page_url: str, token: str) -> str:
+    """Write the screenshot's public link on the rows for *page_url*; returns a note for the agent."""
+    if not len(table):
+        return ""
+    if not _public_url:
+        return "The screenshot link couldn't be added to the results table (the server didn't send its public URL)."
+    url_columns = [c for c in table.columns if c.casefold() in _URL_FIELDS]
+    if not url_columns:
+        return f"The results table has no URL column, so the link isn't in the {SCREENSHOT_COLUMN} column."
+    column = _column(table, SCREENSHOT_COLUMN) or SCREENSHOT_COLUMN
+    link = f"{_public_url}/api/shots/{token}"
+    count = table.set_where(lambda row: any(_same_page(row[c], page_url) for c in url_columns), column, link)
+    if not count:
+        return f"No row in the results table has this URL, so the link isn't in the {column} column."
+    _emit_results(table, emit)
+    return f"Its public link is in the {column} column of {count} row{'s' if count != 1 else ''} (and in the CSV)."
 
 
 def _run_tool(
@@ -1374,7 +1413,7 @@ def _run_tool(
         _emit_results(table, emit)
         return "Results table cleared (0 rows)."
     if name == "screenshot":
-        return _tool_screenshot(args, emit, sessions)
+        return _tool_screenshot(args, table, emit, sessions)
     return f"Error: unknown tool {name!r}. Available: {', '.join(d[0] for d in _TOOL_DOCS)}."
 
 

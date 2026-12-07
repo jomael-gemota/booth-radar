@@ -283,6 +283,8 @@ async def screenshot(
     Take a PNG screenshot of a page and attach it to the reply. Pass `url` to load
     the page fresh (images are shown), or `session` to capture an open browser
     session's current view. Set `full_page=true` to capture the full page height.
+    The screenshot's public link is written to the Screenshot column of rows whose
+    URL column is this page, so pass the URL exactly as it appears in the table.
     Only call this when the user explicitly asks for a screenshot.
     """
     return await _call("screenshot", turn, url=url, session=session, full_page=full_page)
