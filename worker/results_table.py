@@ -22,6 +22,8 @@ class ResultsTable:
         rows = rows or []
         self.conversation_id = conversation_id
         self.job_lock = ""
+        # Page URL → public screenshot link, written on that page's rows
+        self.screenshot_links: dict[str, str] = {}
         self._lock = threading.RLock()
         self.columns: list[str] = list(rows[0].keys()) if rows else []
         self.key_fields: list[str] = list(self.columns)
