@@ -21,6 +21,7 @@ import UserLogsPage from './UserLogsPage'
 import AdminConversationsPage from './AdminConversationsPage'
 import ExportButton from './ExportButton'
 import JobChip from './JobChip'
+import ImageLightbox from './ImageLightbox'
 import { readStyleList, STYLE_LIST_ACCEPT, type StyleList } from '../lib/styleList'
 import { renderMarkdown } from '../lib/markdown'
 import './ChatBox.css'
@@ -1562,14 +1563,25 @@ function fileExtension(name: string) {
 }
 
 function AttachmentChip({ file }: { file: Attachment }) {
+  const [enlarged, setEnlarged] = useState(false)
+  const closeLightbox = useCallback(() => setEnlarged(false), [])
+
   if (file.mime?.startsWith('image/')) {
     return (
       <div className="attachment-image">
-        <img
-          src={`/api/files/${file.id}`}
-          alt={file.name}
-          className="attachment-image-preview"
-        />
+        <button
+          type="button"
+          className="attachment-image-open"
+          onClick={() => setEnlarged(true)}
+          title="Click to enlarge"
+        >
+          <img
+            src={`/api/files/${file.id}`}
+            alt={file.name}
+            className="attachment-image-preview"
+          />
+        </button>
+        {enlarged && <ImageLightbox src={`/api/files/${file.id}`} alt={file.name} onClose={closeLightbox} />}
         <a
           className="attachment-image-download"
           href={`/api/files/${file.id}`}

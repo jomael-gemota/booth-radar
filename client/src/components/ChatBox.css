@@ -924,6 +924,14 @@
   max-width: 480px;
 }
 
+.attachment-image-open {
+  display: block;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+}
+
 .attachment-image-preview {
   display: block;
   width: 100%;
@@ -931,6 +939,12 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   object-fit: contain;
+  transition: border-color 0.12s;
+}
+
+.attachment-image-open:hover .attachment-image-preview,
+.attachment-image-open:focus-visible .attachment-image-preview {
+  border-color: var(--accent);
 }
 
 .attachment-image-download {
