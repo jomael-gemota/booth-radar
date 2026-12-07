@@ -9,8 +9,9 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { connectDb } from './db.js';
-import { attachWorker, ensureResultSnapshotIndexes, isWorkerConnected } from './relay.js';
+import { attachWorker, ensureFileIndexes, ensureResultSnapshotIndexes, isWorkerConnected } from './relay.js';
 import { chatRouter } from './routes/chat.js';
+import { shotsRouter } from './routes/shots.js';
 import { jobsRouter } from './routes/jobs.js';
 import { ensureJobIndexes } from './jobs.js';
 import { greetingRouter } from './routes/greeting.js';
@@ -27,6 +28,7 @@ async function main() {
   await connectDb();
   await ensureJobIndexes();
   await ensureResultSnapshotIndexes();
+  await ensureFileIndexes();
 
   const MONGODB_URI = process.env.MONGODB_URI ?? 'mongodb://localhost:27017';
 
@@ -74,6 +76,7 @@ async function main() {
   app.use('/api/chat', express.json({ limit: '2mb' }));
   app.use(express.json());
 
+  app.use('/api', shotsRouter);
   app.use('/api', authRouter);
   app.use('/api', accountRouter);
   app.use('/api', adminRouter);

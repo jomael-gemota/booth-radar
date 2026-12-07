@@ -64,15 +64,21 @@ export interface FileDoc {
   size: number;
   data: Binary;
   createdAt: Date;
+  /** Screenshots only: opens the file at /api/shots/:token without signing in. */
+  publicToken?: string;
 }
 
 interface WorkerFilePayload {
   name: string;
   mime: string;
   data: string;
+  publicToken?: string;
 }
 
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES ?? 10 * 1024 * 1024);
+// Screenshot links in the results table are built from this, so it must be the app's public URL
+const PUBLIC_URL = process.env.BASE_URL ?? 'http://localhost:3001';
+const PUBLIC_TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 
 export interface ConversationDoc {
   _id: ObjectId;
@@ -162,6 +168,10 @@ export function resultSnapshots() {
 
 export async function ensureResultSnapshotIndexes(): Promise<void> {
   await resultSnapshots().createIndex({ conversationId: 1, turnId: 1 }, { unique: true });
+}
+
+export async function ensureFileIndexes(): Promise<void> {
+  await files().createIndex({ publicToken: 1 }, { unique: true, sparse: true });
 }
 
 function resultsRef(turnId: string, rows: ResultRow[]): ResultsRef {
@@ -387,18 +397,23 @@ async function freezeLiveResults(turn: Turn): Promise<void> {
   );
 }
 
-/** Store a worker file and return the metadata sent to the browser (never the bytes). */
-function acceptFile(turn: Turn, payload: WorkerFilePayload): Attachment | null {
+/**
+ * Store a worker file, then send its metadata (never the bytes) to the browser: it
+ * loads images from /api/files/:id as soon as it hears about them.
+ */
+function acceptFile(turnId: string, turn: Turn, payload: WorkerFilePayload): void {
   const name = typeof payload?.name === 'string' ? payload.name.trim() : '';
-  if (!name || typeof payload.data !== 'string') return null;
+  if (!name || typeof payload.data !== 'string') return;
   const data = Buffer.from(payload.data, 'base64');
   if (data.length > MAX_FILE_BYTES) {
     console.warn(`[files] rejected ${name}: ${data.length} bytes > ${MAX_FILE_BYTES}`);
-    return null;
+    return;
   }
 
   const _id = new ObjectId();
   const mime = typeof payload.mime === 'string' ? payload.mime : 'application/octet-stream';
+  const token = payload.publicToken;
+  const publicToken = mime === 'image/png' && typeof token === 'string' && PUBLIC_TOKEN_RE.test(token) ? token : undefined;
   const attachment: Attachment = { id: _id.toHexString(), name, size: data.length, mime };
   turn.attachments.push(attachment);
   turn.pendingFiles.push(
@@ -411,13 +426,18 @@ function acceptFile(turn: Turn, payload: WorkerFilePayload): Attachment | null {
         size: data.length,
         data: new Binary(data),
         createdAt: new Date(),
+        ...(publicToken ? { publicToken } : {}),
       })
-      .catch((err) => {
-        console.error(`[db] failed to store file ${name}`, err);
-        turn.attachments = turn.attachments.filter((a) => a.id !== attachment.id);
-      }),
+      .then(
+        () => {
+          if (!turn.finished) broadcast(turnId, turn, 'file', attachment);
+        },
+        (err) => {
+          console.error(`[db] failed to store file ${name}`, err);
+          turn.attachments = turn.attachments.filter((a) => a.id !== attachment.id);
+        },
+      ),
   );
-  return attachment;
 }
 
 // ── Cancel API ────────────────────────────────────────────────────────────
@@ -502,6 +522,7 @@ export function attachWorker(ws: WebSocket): void {
     orphanTurns();
     previous.terminate();
   }
+  ws.send(JSON.stringify({ type: 'config', publicUrl: PUBLIC_URL }));
   dispatchJobs().catch((err) => console.error('[jobs] failed to dispatch unfinished jobs', err));
 
   let helloReceived = false;
@@ -549,15 +570,23 @@ export function attachWorker(ws: WebSocket): void {
     if (!turn || turn.finished) return;
 
     if (msg.type === 'file') {
-      const attachment = acceptFile(turn, msg.payload as WorkerFilePayload);
-      if (attachment) broadcast(msg.turnId, turn, 'file', attachment);
+      acceptFile(msg.turnId, turn, msg.payload as WorkerFilePayload);
       return;
     }
 
-    persist(msg.turnId, turn, msg.type, msg.payload).catch((err) =>
-      console.error('[db] failed to persist turn event', err),
-    );
-    broadcast(msg.turnId, turn, msg.type, msg.payload);
+    const relay = () => {
+      if (turn.finished) return;
+      persist(msg.turnId, turn, msg.type, msg.payload).catch((err) =>
+        console.error('[db] failed to persist turn event', err),
+      );
+      broadcast(msg.turnId, turn, msg.type, msg.payload);
+    };
+    // `done` closes the stream, so it waits until every file has been sent
+    if (msg.type === 'done' && turn.pendingFiles.length) {
+      Promise.allSettled(turn.pendingFiles).then(relay);
+      return;
+    }
+    relay();
   });
 
   const detach = () => {
