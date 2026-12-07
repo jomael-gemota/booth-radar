@@ -64,15 +64,21 @@ export interface FileDoc {
   size: number;
   data: Binary;
   createdAt: Date;
+  /** Screenshots only: opens the file at /api/shots/:token without signing in. */
+  publicToken?: string;
 }
 
 interface WorkerFilePayload {
   name: string;
   mime: string;
   data: string;
+  publicToken?: string;
 }
 
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES ?? 10 * 1024 * 1024);
+// Screenshot links in the results table are built from this, so it must be the app's public URL
+const PUBLIC_URL = process.env.BASE_URL ?? 'http://localhost:3001';
+const PUBLIC_TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 
 export interface ConversationDoc {
   _id: ObjectId;
@@ -162,6 +168,10 @@ export function resultSnapshots() {
 
 export async function ensureResultSnapshotIndexes(): Promise<void> {
   await resultSnapshots().createIndex({ conversationId: 1, turnId: 1 }, { unique: true });
+}
+
+export async function ensureFileIndexes(): Promise<void> {
+  await files().createIndex({ publicToken: 1 }, { unique: true, sparse: true });
 }
 
 function resultsRef(turnId: string, rows: ResultRow[]): ResultsRef {
@@ -399,6 +409,8 @@ function acceptFile(turn: Turn, payload: WorkerFilePayload): Attachment | null {
 
   const _id = new ObjectId();
   const mime = typeof payload.mime === 'string' ? payload.mime : 'application/octet-stream';
+  const token = payload.publicToken;
+  const publicToken = mime === 'image/png' && typeof token === 'string' && PUBLIC_TOKEN_RE.test(token) ? token : undefined;
   const attachment: Attachment = { id: _id.toHexString(), name, size: data.length, mime };
   turn.attachments.push(attachment);
   turn.pendingFiles.push(
@@ -411,6 +423,7 @@ function acceptFile(turn: Turn, payload: WorkerFilePayload): Attachment | null {
         size: data.length,
         data: new Binary(data),
         createdAt: new Date(),
+        ...(publicToken ? { publicToken } : {}),
       })
       .catch((err) => {
         console.error(`[db] failed to store file ${name}`, err);
@@ -502,6 +515,7 @@ export function attachWorker(ws: WebSocket): void {
     orphanTurns();
     previous.terminate();
   }
+  ws.send(JSON.stringify({ type: 'config', publicUrl: PUBLIC_URL }));
   dispatchJobs().catch((err) => console.error('[jobs] failed to dispatch unfinished jobs', err));
 
   let helloReceived = false;
